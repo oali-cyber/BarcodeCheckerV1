@@ -1,4 +1,3 @@
-%%writefile app.py
 import streamlit as st
 import google.generativeai as genai
 import pandas as pd
@@ -18,7 +17,12 @@ This tool uses **Gemini Pro** to extract names from PDFs/Images and matches them
 # --- Sidebar: Setup ---
 with st.sidebar:
     st.header("1. Configuration")
-    api_key = st.text_input("Enter Google Gemini API Key", type="password")
+    # We check if the key is in secrets (for Cloud) or ask user to paste it (for local)
+    if 'GEMINI_API_KEY' in st.secrets:
+        api_key = st.secrets['GEMINI_API_KEY']
+        st.success("API Key loaded from System Secrets! 🔒")
+    else:
+        api_key = st.text_input("Enter Google Gemini API Key", type="password")
     
     st.header("2. Upload Reference List")
     st.info("Format: Col A = Barcode, Col B = Name")
@@ -57,11 +61,13 @@ with st.sidebar:
 # --- Main Processing Logic ---
 
 def get_gemini_response(image, prompt):
+    """Sends image to Gemini 1.5 Pro for extraction"""
     model = genai.GenerativeModel('gemini-1.5-pro')
     response = model.generate_content([prompt, image])
     return response.text
 
 def clean_json_string(json_str):
+    """Cleans markdown formatting from JSON response"""
     json_str = json_str.replace('```json', '').replace('```', '')
     return json_str.strip()
 
@@ -78,29 +84,39 @@ if st.button("🚀 Process with Gemini", type="primary"):
     else:
         genai.configure(api_key=api_key)
         
+        # 1. Convert PDF to Images
         images = []
         with st.spinner("Converting PDF pages to images..."):
             if uploaded_file.type == "application/pdf":
                 images = convert_from_bytes(uploaded_file.read())
             else:
+                # Handle single image upload
                 from PIL import Image
                 images = [Image.open(uploaded_file)]
         
         st.info(f"Processing {len(images)} pages/sections...")
         
+        # 2. Define AI Prompt
         prompt = """
         Analyze this document image. 
         1. Identify the University Name or the Main Header (Letter Subject).
         2. Extract every single person's name listed in the document body.
         3. Return ONLY a JSON object.
-        Structure: {"university": "Name", "names": ["Name 1", "Name 2"]}
+        
+        Structure:
+        {
+            "university": "Name of University or Header",
+            "names": ["Name 1", "Name 2", "Name 3"]
+        }
         """
 
         all_results = []
         progress_bar = st.progress(0)
 
+        # 3. Loop through pages
         for i, img in enumerate(images):
             try:
+                # Call AI
                 response_text = get_gemini_response(img, prompt)
                 clean_json = clean_json_string(response_text)
                 data = json.loads(clean_json)
@@ -108,13 +124,14 @@ if st.button("🚀 Process with Gemini", type="primary"):
                 pdf_uni = data.get('university', 'Unknown')
                 pdf_names = data.get('names', [])
                 
+                # 4. Matching Logic (Fuzzy Match)
                 for p_name in pdf_names:
                     match = process.extractOne(p_name, ref_df['Ref_Name'], scorer=fuzz.token_sort_ratio)
                     
                     matched_ref_name = "No Match"
                     matched_barcodes = []
                     
-                    if match and match[1] > 85: 
+                    if match and match[1] > 85: # Threshold score
                         matched_ref_name = match[0]
                         matched_rows = ref_df[ref_df['Ref_Name'] == matched_ref_name]
                         matched_barcodes = matched_rows['Barcode'].tolist()
@@ -140,12 +157,22 @@ if st.button("🚀 Process with Gemini", type="primary"):
             
             progress_bar.progress((i + 1) / len(images))
 
+        # 6. Final Output
         if all_results:
             final_df = pd.DataFrame(all_results)
+            
             st.success("Processing Complete!")
             st.subheader("Final Consolidated List")
             st.dataframe(final_df, use_container_width=True)
+            
+            # Download Logic
             csv = final_df.to_csv(index=False).encode('utf-8')
-            st.download_button("📥 Download Result (CSV)", csv, "reconciled_data.csv", "text/csv", key='download-csv')
+            st.download_button(
+                "📥 Download Result (CSV)",
+                csv,
+                "reconciled_data.csv",
+                "text/csv",
+                key='download-csv'
+            )
         else:
             st.warning("No names extracted or matched.")
